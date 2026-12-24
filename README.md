@@ -91,6 +91,18 @@ Android App（Kotlin + Jetpack Compose），用來計算 O 型環溝槽的壓縮
 - **App**：溝槽設計分頁「儲存設計」「下載 PDF」，存在手機內；「存檔」分頁可開啟、下載 PDF、刪除。PDF 以系統「儲存位置」視窗存檔
 - **網頁版**：存在瀏覽器（localStorage）；PDF 以 jsPDF＋html2canvas 產生（第一次下載時從 cdnjs 載入，需要網路）
 
+### 嵌入其他系統（共享存檔）
+網頁版預設把存檔放在瀏覽器（localStorage）。嵌入其他系統時，宿主頁在載入前設定 `window.ORING_HOST`，存檔就改存宿主的伺服器：
+```js
+window.ORING_HOST = {
+  designsApi: "/api/tools/oring/designs", // GET 列表、POST 存入（同名同範圍覆蓋）、DELETE {designsApi}/{id}
+  pdfLibs: { html2canvas: "/vendor/…/html2canvas.min.js", jspdf: "/vendor/…/jspdf.umd.min.js" }, // 選填：取代 CDN
+};
+```
+- `GET` 回傳 `{ designs: [{ id, name, record, projectId, projectName, authorName, canDelete }], projects: [{ id, name, canEdit }] }`
+- 「存到」可選「只有我」或可編輯的專案；「存檔」分頁可依範圍篩選，顯示專案與儲存者
+- 使用中的例子：機構研發平台（rboneone-png/m_projects）的「工具 → O型環設計」
+
 ## 預壓量（含公差）
 
 `Squeeze.analyze(O 型環, 溝槽, …)`：預壓量 = 有效線徑 − 溝槽深度，並計算公差最差情況：
