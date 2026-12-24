@@ -301,6 +301,7 @@ tr.pick:hover td { background: var(--accent-soft); }
           <h2>儲存與報告</h2>
           <div class="save-row">
             <div class="field"><label for="saveName">設計名稱</label><div class="input"><input id="saveName" placeholder="例如 液壓缸活塞 Ø26"></div></div>
+            <div class="field" id="scopeField" hidden><label for="saveScope">存到</label><select class="select" id="saveScope"></select></div>
             <button class="btn primary" id="btnSave" type="button">儲存設計</button>
             <button class="btn" id="btnPdf" type="button">下載 PDF</button>
           </div>
@@ -433,7 +434,8 @@ tr.pick:hover td { background: var(--accent-soft); }
   <!-- 存檔 -->
   <section id="tab-saved" role="tabpanel" hidden>
     <div class="panel">
-      <p class="lede">已存的設計只存在這個瀏覽器裡；換手機、換瀏覽器或清除瀏覽資料就看不到。</p>
+      <p class="lede" id="savedLede">已存的設計只存在這個瀏覽器裡；換手機、換瀏覽器或清除瀏覽資料就看不到。</p>
+      <div class="field" id="savedFilterField" hidden><label for="savedFilter">顯示</label><select class="select" id="savedFilter"></select></div>
       <div class="hint" id="savedMsg"></div>
       <div class="saved-list" id="savedList"></div>
     </div>
@@ -1648,8 +1650,59 @@ if (typeof module !== "undefined") module.exports = Core;
   }
 
   // ---- 存檔與 PDF ----
-  let records = store.get("records", []);
-  const saveRecords = () => store.set("records", records);
+  // 預設存在這個瀏覽器（localStorage）。嵌入其他系統時，宿主頁可在載入本頁前設定 window.ORING_HOST：
+  //   designsApi：共享存檔 API。GET → { designs: [{ id, name, record, projectId, projectName, authorName, canDelete }],
+  //               projects: [{ id, name, canEdit }] }；POST { name, projectId, record }（同名同範圍覆蓋）；DELETE designsApi/{id}
+  //   pdfLibs：{ html2canvas, jspdf } 的網址，取代預設的 CDN（宿主有內容安全政策或不能連外時使用）
+  const HOST = window.ORING_HOST || {};
+  const remote = typeof HOST.designsApi === "string";
+  let saved = [];     // [{ id, name, record, projectId, projectName, authorName, canDelete }]
+  let projects = [];  // 可存入的範圍（只在共享存檔時使用）
+  const localItems = () => store.get("records", []).map((r) => ({ id: r.name, name: r.name, record: r, projectId: null, canDelete: true }));
+  async function api(method, url, body) {
+    const res = await fetch(url, {
+      method, credentials: "same-origin",
+      headers: body ? { "content-type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `存檔服務錯誤（${res.status}）`);
+    return data;
+  }
+  async function loadSaved() {
+    if (!remote) { saved = localItems(); return; }
+    const data = await api("GET", HOST.designsApi);
+    saved = data.designs || [];
+    projects = data.projects || [];
+    renderScope();
+  }
+  async function saveDesign(rec, projectId) {
+    if (!remote) {
+      // 同名覆蓋，新的排最前面
+      store.set("records", [rec, ...store.get("records", []).filter((r) => r.name !== rec.name)]);
+      return;
+    }
+    await api("POST", HOST.designsApi, { name: rec.name, projectId, record: rec });
+  }
+  async function deleteDesign(item) {
+    if (!remote) { store.set("records", store.get("records", []).filter((r) => r.name !== item.name)); return; }
+    await api("DELETE", HOST.designsApi + "/" + encodeURIComponent(item.id));
+  }
+  /** 共享存檔：「存到」只列出可編輯的專案；上次選的範圍記在瀏覽器 */
+  function renderScope() {
+    const sel = $("saveScope"), keep = sel.value || store.get("saveScope", "");
+    const opts = [["", "只有我"], ...projects.filter((p) => p.canEdit).map((p) => [p.id, "專案：" + p.name])];
+    sel.innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+    sel.value = opts.some(([v]) => v === keep) ? keep : "";
+  }
+  if (remote) {
+    $("scopeField").hidden = false;
+    $("savedFilterField").hidden = false;
+    $("savedLede").textContent = "存到專案的設計，該專案的成員都看得到；選「只有我」只有自己看得到。";
+    $("saveScope").onchange = () => store.set("saveScope", $("saveScope").value);
+    $("savedFilter").onchange = () => renderSavedList();
+    loadSaved().catch(() => {});
+  }
   const nowStr = () => {
     const d = new Date(), p = (n) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
@@ -1676,15 +1729,17 @@ if (typeof module !== "undefined") module.exports = Core;
 
   function showMsg(id, text, bad) { const el = $(id); el.className = "hint" + (bad ? " bad" : ""); el.textContent = text; }
 
-  $("btnSave").onclick = () => {
+  $("btnSave").onclick = async (e) => {
     const name = $("saveName").value.trim() || defaultName();
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
-      const rec = currentRecord(name);
-      // 同名覆蓋，新的排最前面
-      records = [rec, ...records.filter((r) => r.name !== name)];
-      saveRecords();
-      showMsg("saveMsg", `已儲存「${name}」，可在「存檔」分頁開啟。`);
-    } catch (e) { showMsg("saveMsg", e.message, true); }
+      const projectId = remote ? $("saveScope").value || null : null;
+      await saveDesign(currentRecord(name), projectId);
+      const where = projectId ? `專案「${(projects.find((p) => p.id === projectId) || {}).name || ""}」` : remote ? "「只有我」" : "";
+      showMsg("saveMsg", `已儲存「${name}」${where ? "到" + where : ""}，可在「存檔」分頁開啟。`);
+    } catch (err) { showMsg("saveMsg", err.message, true); }
+    finally { btn.disabled = false; }
   };
   $("btnPdf").onclick = (e) => {
     try { downloadPdf(currentRecord($("saveName").value.trim() || defaultName()), e.currentTarget, "saveMsg"); }
@@ -1716,38 +1771,58 @@ if (typeof module !== "undefined") module.exports = Core;
     showMsg("saveMsg", `已開啟「${rec.name}」（${rec.savedAt}）`);
   }
 
-  function renderSaved() {
+  async function renderSaved() {
+    try { await loadSaved(); } catch (e) { showMsg("savedMsg", e.message, true); }
+    if (remote) {
+      // 篩選：全部、只有我、各專案（有存檔的或可存入的）
+      const sel = $("savedFilter"), keep = sel.value || "all";
+      const names = new Map(projects.map((p) => [p.id, p.name]));
+      saved.forEach((d) => { if (d.projectId && !names.has(d.projectId)) names.set(d.projectId, d.projectName || "專案"); });
+      const opts = [["all", "全部"], ["me", "只有我"], ...[...names].map(([id, n]) => [id, "專案：" + n])];
+      sel.innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+      sel.value = opts.some(([v]) => v === keep) ? keep : "all";
+    }
+    renderSavedList();
+  }
+  let shown = [];
+  function renderSavedList() {
     const list = $("savedList");
-    if (!records.length) {
-      list.innerHTML = `<p class="hint">還沒有存檔。到「溝槽設計」分頁按「儲存設計」，就會出現在這裡。</p>`;
+    const f = remote ? $("savedFilter").value : "all";
+    shown = saved.filter((d) => f === "all" || (f === "me" ? !d.projectId : d.projectId === f));
+    if (!shown.length) {
+      list.innerHTML = `<p class="hint">${saved.length ? "這個範圍沒有存檔。" : "還沒有存檔。到「溝槽設計」分頁按「儲存設計」，就會出現在這裡。"}</p>`;
       return;
     }
-    list.innerHTML = records.map((r, i) => {
+    list.innerHTML = shown.map((d, i) => {
+      const r = d.record;
       let verdict;
       try { verdict = Core.designReport(r).verdictLabel; } catch (e) { verdict = "無法計算"; }
       const u = Core.Units[r.unit];
       return `<div class="saved-card">
-        <b>${esc(r.name)}</b>
+        <b>${esc(d.name)}</b>
+        ${remote ? `<span class="meta">${d.projectId ? "專案：" + esc(d.projectName || "") : "只有我"}${d.authorName ? "　由 " + esc(d.authorName) + " 儲存" : ""}</span>` : ""}
         <span class="meta">${esc(r.savedAt)}　${esc(Core.SealType[r.sealType].label)}・${esc(Core.Service[r.service].label)}</span>
         <span class="meta">${esc(r.sizeLabel || "自訂尺寸")}　ID ${Core.fmtUnit(u, r.ringId)} × CS ${Core.fmtUnit(u, r.ringCs)} ${u.symbol}</span>
         <span class="meta">${esc(verdict)}</span>
         <div class="btns">
           <button class="btn primary" type="button" data-act="open" data-i="${i}">開啟</button>
           <button class="btn" type="button" data-act="pdf" data-i="${i}">下載 PDF</button>
-          <button class="btn danger" type="button" data-act="del" data-i="${i}">刪除</button>
+          ${d.canDelete ? `<button class="btn danger" type="button" data-act="del" data-i="${i}">刪除</button>` : ""}
         </div>
       </div>`;
     }).join("");
   }
-  $("savedList").onclick = (e) => {
+  $("savedList").onclick = async (e) => {
     const b = e.target.closest("button[data-act]"); if (!b) return;
-    const rec = records[Number(b.dataset.i)]; if (!rec) return;
-    if (b.dataset.act === "open") openRecord(rec);
-    else if (b.dataset.act === "pdf") downloadPdf(rec, b, "savedMsg");
+    const item = shown[Number(b.dataset.i)]; if (!item) return;
+    if (b.dataset.act === "open") openRecord(item.record);
+    else if (b.dataset.act === "pdf") downloadPdf(item.record, b, "savedMsg");
     else if (b.dataset.act === "del") {
       // 按兩次才刪除，避免誤觸
-      if (b.dataset.confirm) { records = records.filter((r) => r !== rec); saveRecords(); renderSaved(); showMsg("savedMsg", `已刪除「${rec.name}」`); }
-      else { b.dataset.confirm = "1"; b.textContent = "再按一次確認刪除"; }
+      if (!b.dataset.confirm) { b.dataset.confirm = "1"; b.textContent = "再按一次確認刪除"; return; }
+      try { await deleteDesign(item); showMsg("savedMsg", `已刪除「${item.name}」`); }
+      catch (err) { showMsg("savedMsg", err.message, true); }
+      renderSaved();
     }
   };
 
@@ -1760,8 +1835,8 @@ if (typeof module !== "undefined") module.exports = Core;
     document.head.appendChild(el);
   });
   const ensurePdfLibs = () => (pdfLibs = pdfLibs || Promise.all([
-    loadScript("https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"),
-    loadScript("https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"),
+    loadScript((HOST.pdfLibs && HOST.pdfLibs.html2canvas) || "https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"),
+    loadScript((HOST.pdfLibs && HOST.pdfLibs.jspdf) || "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"),
   ]).catch((e) => { pdfLibs = null; throw e; }));
 
   async function downloadPdf(rec, btn, msgId) {
